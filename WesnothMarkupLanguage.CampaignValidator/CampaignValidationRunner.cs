@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Reflection;
 using System.Text;
+using System.Text.RegularExpressions;
 using WesnothMarkupLanguage;
 
 namespace WesnothMarkupLanguage.CampaignValidator;
@@ -22,10 +23,11 @@ public static class CampaignValidationRunner
 
     public static async Task<CampaignValidationReport> ValidateAsync(CampaignValidatorOptions options, CancellationToken cancellationToken = default)
     {
+        CampaignValidatorApplication.ValidateOptions(options);
         string root = Path.GetFullPath(options.InstallationRoot);
         string dataRoot = Path.Combine(root, "data");
-        var available = DiscoverCampaigns(root);
-        var selected = options.AllCampaigns
+        var available = options.AddOn == null ? DiscoverCampaigns(root) : Array.Empty<string>();
+        var selected = options.AddOn != null ? new[] { options.AddOn } : options.AllCampaigns
             ? available
             : options.Campaigns
                 .Select(name => available.First(candidate => string.Equals(candidate, name, StringComparison.OrdinalIgnoreCase)))
@@ -33,6 +35,8 @@ public static class CampaignValidationRunner
                 .OrderBy(name => name, StringComparer.Ordinal)
                 .ToArray();
 
+        var paths = new SourceRoots(root, options.AddOnsRoot == null ? null : Path.GetFullPath(options.AddOnsRoot));
+        string? version = await ReadVersionAsync(dataRoot, cancellationToken);
         var report = new CampaignValidationReport
         {
             GeneratedAtUtc = DateTimeOffset.UtcNow,
@@ -41,9 +45,10 @@ public static class CampaignValidationRunner
             InstallationRoot = root,
             Configuration = new ValidationConfiguration
             {
-                Selection = options.AllCampaigns ? "All" : "Selected",
-                Difficulty = "NORMAL",
-                WesnothVersion = "1.18.7",
+                Selection = options.AddOn != null ? "AddOn" : options.AllCampaigns ? "All" : "Selected",
+                Difficulty = options.Difficulty,
+                WesnothVersion = version ?? new WmlPreprocessorOptions().Defines["WESNOTH_VERSION"],
+                VersionSource = version == null ? "LibraryDefault" : "data/tools/wesnoth/version.py",
                 MaxOutputBytes = checked((long)options.MaxOutputMiB * 1024 * 1024)
             }
         };
@@ -51,35 +56,71 @@ public static class CampaignValidationRunner
         foreach (string campaign in selected)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            report.Campaigns.Add(await ValidateCampaignAsync(root, dataRoot, campaign, report.Configuration.MaxOutputBytes, cancellationToken));
+            report.Campaigns.Add(await ValidateCampaignAsync(paths, dataRoot, campaign, options.CampaignId, report.Configuration, cancellationToken));
         }
 
         report.Summary = BuildSummary(report.Campaigns);
         return report;
     }
 
-    private static async Task<CampaignValidationResult> ValidateCampaignAsync(string root, string dataRoot, string campaign, long maxOutputBytes, CancellationToken cancellationToken)
+    // Read only literal assignments. Never import or run the installation's Python code.
+    private static async Task<string?> ReadVersionAsync(string dataRoot, CancellationToken cancellationToken)
+    {
+        var resolver = new FileSystemWmlSourceResolver(dataRoot);
+        var source = await resolver.ResolveAsync("tools/wesnoth/version.py", null, cancellationToken);
+        if (source == null) return null;
+        var parts = new Dictionary<string, int>();
+        foreach (Match match in Regex.Matches(source.Text, @"(?m)^(major|minor|release)[ \t]*=[ \t]*([0-9]+)[ \t]*(?:#.*)?\r?$"))
+        {
+            if (!int.TryParse(match.Groups[2].Value, out int value) || !parts.TryAdd(match.Groups[1].Value, value)) return null;
+        }
+        return parts.Count == 3 ? new Version(parts["major"], parts["minor"], parts["release"]).ToString() : null;
+    }
+
+    private static async Task<CampaignValidationResult> ValidateCampaignAsync(SourceRoots root, string dataRoot, string campaign, string? campaignId, ValidationConfiguration configuration, CancellationToken cancellationToken)
     {
         var stopwatch = Stopwatch.StartNew();
-        string campaignRoot = Path.Combine(dataRoot, "campaigns", campaign);
-        string entry = Path.Combine(campaignRoot, "_main.cfg");
-        var result = new CampaignValidationResult { Name = campaign, EntryPath = Logical(entry, root) };
-
-        result.ScenarioFiles = await ValidateFileSetAsync(root, Path.Combine(campaignRoot, "scenarios"), "ScenarioFile", "scenario", cancellationToken);
-        result.UnitFiles = await ValidateFileSetAsync(root, Path.Combine(campaignRoot, "units"), "UnitFile", "unit_type", cancellationToken);
-        result.ScenarioFileCount = result.ScenarioFiles.Count;
-        result.UnitFileCount = result.UnitFiles.Count;
+        var result = new CampaignValidationResult { Name = campaign };
 
         try
         {
+            var resolver = new FileSystemWmlSourceResolver(dataRoot);
+            string campaignRoot = Path.Combine(dataRoot, "campaigns", campaign);
+            string include = "campaigns/" + campaign + "/";
+            if (root.AddOns != null)
+            {
+                var sources = await AddOnCatalog.ResolveAsync(root.AddOns, campaign, cancellationToken);
+                foreach (var addOn in sources)
+                {
+                    resolver.RegisterAddOn(addOn.Id, addOn.Directory);
+                    result.AddOns.Add(new ValidationAddOn(addOn.Id, addOn.Version, addOn.Type, addOn.Dependencies));
+                }
+                campaignRoot = sources[^1].Directory;
+                include = "~add-ons/" + campaign + "/";
+            }
+            string entry = Path.Combine(campaignRoot, "_main.cfg");
+            result.EntryPath = Logical(entry, root);
+            foreach (string directory in Directory.EnumerateDirectories(campaignRoot, "scenarios*").Order(StringComparer.Ordinal))
+            {
+                string suffix = Path.GetFileName(directory)["scenarios".Length..];
+                if (suffix.Length != 0 && (root.AddOns == null || !suffix.All(char.IsAsciiDigit))) continue;
+                result.ScenarioFiles.AddRange(await ValidateFileSetAsync(root, directory, "ScenarioFile", "scenario", cancellationToken));
+            }
+            result.UnitFiles = await ValidateFileSetAsync(root, Path.Combine(campaignRoot, "units"), "UnitFile", "unit_type", cancellationToken);
+            result.ScenarioFileCount = result.ScenarioFiles.Count;
+            result.UnitFileCount = result.UnitFiles.Count;
+
             string source = await File.ReadAllTextAsync(entry, cancellationToken);
             var metadataSyntax = WmlParser.Parse(source, entry);
             var candidates = metadataSyntax.Document.FindTags("campaign").ToArray();
-            var matching = candidates.Where(tag => string.Equals(tag.GetAttribute("id"), campaign, StringComparison.OrdinalIgnoreCase)).ToArray();
-            WmlTag? metadata = matching.Length == 1 ? matching[0] : candidates.Length == 1 ? candidates[0] : null;
+            var matching = candidates.Where(tag => string.Equals(tag.GetAttribute("id"), campaignId ?? campaign,
+                campaignId == null ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)).ToArray();
+            WmlTag? metadata = matching.Length == 1 ? matching[0] : campaignId == null && candidates.Length == 1 ? candidates[0] : null;
             if (metadata == null)
             {
-                AddFailure(result, "CampaignMetadata", "VAL1001", $"Campaign metadata for '{campaign}' is missing or ambiguous.");
+                string choices = root.AddOns != null && candidates.Length > 0
+                    ? " Select --campaign-id from " + string.Join(", ", candidates.Select(c => c.GetAttribute("id"))) + "." : "";
+                AddFailure(result, "CampaignMetadata", "VAL1001", $"Campaign metadata for '{campaignId ?? campaign}' is missing or ambiguous." + choices);
                 return Complete(result, stopwatch);
             }
 
@@ -91,12 +132,14 @@ public static class CampaignValidationRunner
                 return Complete(result, stopwatch);
             }
 
-            var resolver = new FileSystemWmlSourceResolver(dataRoot);
-            var preprocessorOptions = new WmlPreprocessorOptions { SourceResolver = resolver, MaxOutputBytes = maxOutputBytes };
+            var preprocessorOptions = new WmlPreprocessorOptions { SourceResolver = resolver, MaxOutputBytes = configuration.MaxOutputBytes };
+            preprocessorOptions.SetWesnothVersion(configuration.WesnothVersion);
             preprocessorOptions.Defines[result.CampaignDefine] = string.Empty;
-            preprocessorOptions.Defines["NORMAL"] = string.Empty;
+            preprocessorOptions.Defines[configuration.Difficulty] = string.Empty;
+            result.ExtraDefines = (metadata.GetAttribute("extra_defines") ?? "").Split(',', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+            foreach (string define in result.ExtraDefines) preprocessorOptions.Defines[define] = string.Empty;
 
-            string composite = "{core/}\n{campaigns/" + campaign + "/}\n";
+            string composite = "{core/}\n{" + include + "}\n";
             string syntheticSource = Path.Combine(dataRoot, "campaign-validator.cfg");
             var processed = await WmlPreprocessor.ProcessAsync(composite, preprocessorOptions, syntheticSource, cancellationToken);
 
@@ -104,23 +147,34 @@ public static class CampaignValidationRunner
             result.ExpandedUtf8Bytes = Encoding.UTF8.GetByteCount(processed.Text);
             result.MacroCount = processed.Macros.Count;
             result.SourceMapEntryCount = processed.SourceMap.Count;
-            result.SourceFiles = processed.SourceMap
-                .Select(entry => NormalizeSource(entry.Source, root))
-                .Where(path => path != null)
-                .Cast<string>()
-                .Distinct(StringComparer.OrdinalIgnoreCase)
-                .OrderBy(path => path, StringComparer.Ordinal)
-                .ToList();
-            result.SourceFileCount = result.SourceFiles.Count;
             result.RootTagCount = processed.Syntax.Document.Tags.Count();
             result.TotalTagCount = CountTags(processed.Syntax.Document.Children);
             result.AttributeCount = CountAttributes(processed.Syntax.Document.Children);
             result.Scenarios = ExtractScenarios(processed, root);
-            result.Units = ExtractUnits(processed, root, campaign);
+            result.Units = ExtractUnits(processed, root, Logical(campaignRoot, root) + "/");
             result.ScenarioCount = result.Scenarios.Count;
             result.UnitTypeCount = result.Units.Count;
             result.Diagnostics.AddRange(processed.Diagnostics.Select(diagnostic => ConvertDiagnostic("Preprocessor", diagnostic, root)));
             result.Diagnostics.AddRange(processed.Syntax.Diagnostics.Select(diagnostic => ConvertDiagnostic("Parser", diagnostic, root)));
+
+            var sourcesUsed = processed.SourceMap.Select(item => item.Source);
+            var awards = processed;
+            if (!processed.Syntax.Document.FindTags("achievement_group", false).Any() && File.Exists(Path.Combine(campaignRoot, "achievements.cfg")))
+            {
+                var file = await resolver.ResolveAsync(include + "achievements.cfg", null, cancellationToken);
+                if (file == null) throw new IOException("Cannot resolve achievements.cfg.");
+                awards = await WmlPreprocessor.ProcessAsync(file.Text, preprocessorOptions, file.Path, cancellationToken);
+                result.Diagnostics.AddRange(awards.Diagnostics.Select(d => ConvertDiagnostic("AchievementPreprocessor", d, root)));
+                result.Diagnostics.AddRange(awards.Syntax.Diagnostics.Select(d => ConvertDiagnostic("AchievementParser", d, root)));
+                sourcesUsed = sourcesUsed.Concat(awards.SourceMap.Select(item => item.Source)).Append(file.Path);
+            }
+            result.Achievements = ExtractAchievements(awards, root);
+            result.SourceFiles = sourcesUsed.OfType<string>()
+                .Distinct(OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal)
+                .Select(source => Logical(source, root))
+                .Order(StringComparer.Ordinal)
+                .ToList();
+            result.SourceFileCount = result.SourceFiles.Count;
         }
         catch (WmlException ex) when (ex.Message.IndexOf("Maximum preprocessor output size exceeded", StringComparison.OrdinalIgnoreCase) >= 0)
         {
@@ -128,9 +182,13 @@ public static class CampaignValidationRunner
             result.FailureKind = "OutputLimit";
             result.Diagnostics.Add(ToolDiagnostic("VAL2001", ex.Message));
         }
-        catch (OperationCanceledException)
+        catch (InvalidDataException ex)
         {
-            throw;
+            AddFailure(result, "AddOnMetadata", "VAL1003", ex.Message);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            AddFailure(result, "Source", "VAL3001", root.NormalizeMessage(ex.Message));
         }
 
         return Complete(result, stopwatch);
@@ -151,12 +209,29 @@ public static class CampaignValidationRunner
         return result;
     }
 
-    private static async Task<List<ValidationFileResult>> ValidateFileSetAsync(string root, string directory, string phase, string primaryTag, CancellationToken cancellationToken)
+    private static IEnumerable<string> ConfigurationFiles(string directory)
+    {
+        if (File.GetAttributes(directory).HasFlag(FileAttributes.ReparsePoint))
+            throw new UnauthorizedAccessException($"Linked configuration directory '{Path.GetFileName(directory)}'.");
+        foreach (string entry in Directory.EnumerateFileSystemEntries(directory))
+        {
+            var attributes = File.GetAttributes(entry);
+            if (attributes.HasFlag(FileAttributes.ReparsePoint))
+                throw new UnauthorizedAccessException($"Linked configuration entry '{Path.GetFileName(entry)}'.");
+            if (attributes.HasFlag(FileAttributes.Directory))
+            {
+                foreach (var file in ConfigurationFiles(entry)) yield return file;
+            }
+            else if (Path.GetExtension(entry).Equals(".cfg", StringComparison.OrdinalIgnoreCase)) yield return entry;
+        }
+    }
+
+    private static async Task<List<ValidationFileResult>> ValidateFileSetAsync(SourceRoots root, string directory, string phase, string primaryTag, CancellationToken cancellationToken)
     {
         var results = new List<ValidationFileResult>();
         if (!Directory.Exists(directory)) return results;
 
-        foreach (string file in Directory.GetFiles(directory, "*.cfg", SearchOption.AllDirectories).OrderBy(path => Logical(path, root), StringComparer.Ordinal))
+        foreach (string file in ConfigurationFiles(directory).OrderBy(path => Logical(path, root), StringComparer.Ordinal))
         {
             cancellationToken.ThrowIfCancellationRequested();
             var stopwatch = Stopwatch.StartNew();
@@ -182,13 +257,9 @@ public static class CampaignValidationRunner
                     .ToList();
                 result.Diagnostics.AddRange(syntax.Diagnostics.Select(diagnostic => ConvertDiagnostic("Parser", diagnostic, root)));
             }
-            catch (IOException ex)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                result.Diagnostics.Add(ToolDiagnostic("VAL3001", $"Could not read '{result.Path}': {ex.Message}"));
-            }
-            catch (UnauthorizedAccessException ex)
-            {
-                result.Diagnostics.Add(ToolDiagnostic("VAL3001", $"Could not read '{result.Path}': {ex.Message}"));
+                result.Diagnostics.Add(ToolDiagnostic("VAL3001", $"Could not read '{result.Path}': {root.NormalizeMessage(ex.Message)}"));
             }
 
             result.Status = HasError(result.Diagnostics) ? "Failed" : "Passed";
@@ -201,16 +272,23 @@ public static class CampaignValidationRunner
         return results;
     }
 
-    private static List<CampaignScenarioInfo> ExtractScenarios(WmlPreprocessorResult processed, string root)
+    private static List<ValidationAchievement> ExtractAchievements(WmlPreprocessorResult processed, SourceRoots root)
+        => processed.Syntax.Document.FindTags("achievement_group", false)
+            .SelectMany(group => group.FindTags("achievement").Select(tag => new ValidationAchievement(
+                group.GetAttribute("content_for"), tag.GetAttribute("id"), tag.GetAttribute("max_progress"),
+                tag.FindTags("sub_achievement").Count(), ConvertProvenance(tag.Provenance, root))))
+            .ToList();
+
+    private static List<CampaignScenarioInfo> ExtractScenarios(WmlPreprocessorResult processed, SourceRoots root)
         => processed.Syntax.Document.FindTags("scenario")
             .Select(tag => new CampaignScenarioInfo
             {
                 Id = tag.GetAttribute("id"),
                 Name = tag.GetAttribute("name"),
                 NextScenario = tag.GetAttribute("next_scenario"),
-                MapData = tag.GetAttribute("map_data"),
+                HasMapData = tag.GetAttribute("map_data") != null,
                 MapFile = tag.GetAttribute("map_file"),
-                Source = MapSource(processed.SourceMap, tag.Span?.Start, root),
+                Source = NormalizeSource(tag.Provenance?.LogicalSource, root),
                 Provenance = ConvertProvenance(tag.Provenance, root),
                 SideCount = tag.FindTags("side", true).Count(),
                 EventCount = tag.FindTags("event", true).Count(),
@@ -222,11 +300,11 @@ public static class CampaignValidationRunner
             .ThenBy(item => item.Name ?? string.Empty, StringComparer.Ordinal)
             .ToList();
 
-    private static List<CampaignUnitInfo> ExtractUnits(WmlPreprocessorResult processed, string root, string campaign)
+    private static List<CampaignUnitInfo> ExtractUnits(WmlPreprocessorResult processed, SourceRoots root, string campaignPrefix)
         => processed.Syntax.Document.FindTags("unit_type")
             .Select(tag =>
             {
-                string? source = MapSource(processed.SourceMap, tag.Span?.Start, root);
+                string? source = NormalizeSource(tag.Provenance?.LogicalSource, root);
                 return new CampaignUnitInfo
             {
                 Id = tag.GetAttribute("id"),
@@ -246,7 +324,7 @@ public static class CampaignValidationRunner
                 AttributeCount = CountAttributes(tag.Children)
             };
             })
-            .Where(item => item.Source != null && item.Source.StartsWith("data/campaigns/" + campaign + "/", StringComparison.OrdinalIgnoreCase))
+            .Where(item => item.Source != null && item.Source.StartsWith(campaignPrefix, StringComparison.OrdinalIgnoreCase))
             .OrderBy(item => item.Id ?? string.Empty, StringComparer.Ordinal)
             .ThenBy(item => item.Name ?? string.Empty, StringComparer.Ordinal)
             .ToList();
@@ -276,7 +354,8 @@ public static class CampaignValidationRunner
             UnitFiles = list.Sum(item => item.UnitFileCount),
             UnitFilesPassed = list.Sum(item => item.UnitFiles.Count(file => file.Status == "Passed")),
             UnitFilesFailed = list.Sum(item => item.UnitFiles.Count(file => file.Status == "Failed")),
-            UnitTypes = list.Sum(item => item.UnitTypeCount)
+            UnitTypes = list.Sum(item => item.UnitTypeCount),
+            Achievements = list.Sum(item => item.Achievements.Count)
         };
     }
 
@@ -294,12 +373,12 @@ public static class CampaignValidationRunner
 
     private static ValidationDiagnostic ToolDiagnostic(string code, string message) => new() { Phase = "Tool", Code = code, Severity = "Error", Message = message };
 
-    private static ValidationDiagnostic ConvertDiagnostic(string phase, WmlDiagnostic diagnostic, string root) => new()
+    private static ValidationDiagnostic ConvertDiagnostic(string phase, WmlDiagnostic diagnostic, SourceRoots root) => new()
     {
         Phase = phase,
         Code = diagnostic.Code,
         Severity = diagnostic.Severity.ToString(),
-        Message = diagnostic.Message,
+        Message = root.NormalizeMessage(diagnostic.Message),
         Span = new ValidationSpan
         {
             Source = NormalizeSource(diagnostic.Span.Source, root),
@@ -322,7 +401,7 @@ public static class CampaignValidationRunner
         Provenance = ConvertProvenance(diagnostic.Provenance, root)
     };
 
-    private static ValidationProvenance? ConvertProvenance(WmlExpansionProvenance? provenance, string root)
+    private static ValidationProvenance? ConvertProvenance(WmlExpansionProvenance? provenance, SourceRoots root)
         => provenance == null
             ? null
             : new ValidationProvenance
@@ -336,7 +415,7 @@ public static class CampaignValidationRunner
                 }).ToList()
             };
 
-    private static ValidationSourceReference ConvertSourceReference(WmlSourceReference source, string root) => new()
+    private static ValidationSourceReference ConvertSourceReference(WmlSourceReference source, SourceRoots root) => new()
     {
         Source = NormalizeSource(source.Source, root),
         Precision = source.Precision.ToString(),
@@ -346,26 +425,36 @@ public static class CampaignValidationRunner
         Column = source.Column
     };
 
-    private static string? NormalizeSource(string? source, string root)
+    private sealed record SourceRoots(string Installation, string? AddOns)
+    {
+        public string NormalizeMessage(string message)
+        {
+            if (AddOns != null) message = ReplacePrefix(message, AddOns, "add-ons/");
+            return ReplacePrefix(message, Installation, "");
+        }
+
+        private static string ReplacePrefix(string message, string path, string replacement)
+        {
+            string prefix = Path.TrimEndingDirectorySeparator(path) + Path.DirectorySeparatorChar;
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            return message.Replace(prefix, replacement, comparison).Replace(prefix.Replace('\\', '/'), replacement, comparison);
+        }
+    }
+
+    private static string? NormalizeSource(string? source, SourceRoots root)
     {
         if (source == null) return null;
         if (!Path.IsPathRooted(source)) return source.Replace('\\', '/');
-        string full = Path.GetFullPath(source);
-        string prefix = root.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
-        return full.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ? Path.GetRelativePath(root, full).Replace('\\', '/') : full.Replace('\\', '/');
+        if (root.AddOns != null)
+        {
+            string relative = Path.GetRelativePath(root.AddOns, source).Replace('\\', '/');
+            if (!Path.IsPathRooted(relative) && relative != ".." && !relative.StartsWith("../", StringComparison.Ordinal))
+                return "add-ons/" + relative;
+        }
+        return Path.GetRelativePath(root.Installation, source).Replace('\\', '/');
     }
 
-    private static string Logical(string path, string root) => NormalizeSource(path, root)!;
-
-    private static string? MapSource(IReadOnlyList<WmlSourceMapEntry> sourceMap, int? outputStart, string root)
-    {
-        if (outputStart == null) return null;
-        var entry = sourceMap
-            .Where(item => item.OutputStart <= outputStart.Value && outputStart.Value <= item.OutputStart + item.OutputLength)
-            .OrderBy(item => item.OutputLength)
-            .FirstOrDefault();
-        return NormalizeSource(entry?.Source, root);
-    }
+    private static string Logical(string path, SourceRoots root) => NormalizeSource(path, root)!;
 
     private static int CountTags(IEnumerable<WmlNode> nodes) => nodes.Sum(node => node is WmlTag tag ? 1 + CountTags(tag.Children) : 0);
     private static int CountAttributes(IEnumerable<WmlNode> nodes) => nodes.Sum(node => node is WmlAttribute ? 1 : node is WmlTag tag ? CountAttributes(tag.Children) : 0);
@@ -374,7 +463,7 @@ public static class CampaignValidationRunner
 
 public sealed class CampaignValidationReport
 {
-    public string SchemaVersion { get; set; } = "1.2";
+    public string SchemaVersion { get; set; } = "1.3";
     public string ToolVersion { get; set; } = "";
     public string LibraryVersion { get; set; } = "";
     public DateTimeOffset GeneratedAtUtc { get; set; }
@@ -389,6 +478,7 @@ public sealed class ValidationConfiguration
     public string Selection { get; set; } = "";
     public string Difficulty { get; set; } = "NORMAL";
     public string WesnothVersion { get; set; } = "1.18.7";
+    public string VersionSource { get; set; } = "LibraryDefault";
     public long MaxOutputBytes { get; set; }
 }
 
@@ -408,13 +498,20 @@ public sealed class ValidationSummary
     public int UnitFilesPassed { get; set; }
     public int UnitFilesFailed { get; set; }
     public int UnitTypes { get; set; }
+    public int Achievements { get; set; }
 }
+
+public sealed record ValidationAddOn(string Id, string? Version, string? Type, IReadOnlyList<string> Dependencies);
+public sealed record ValidationAchievement(string? ContentFor, string? Id, string? MaxProgress, int SubAchievementCount, ValidationProvenance? Provenance);
 
 public sealed class CampaignValidationResult
 {
     public string Name { get; set; } = "";
     public string? CampaignId { get; set; }
     public string? CampaignDefine { get; set; }
+    public string[] ExtraDefines { get; set; } = [];
+    public List<ValidationAddOn> AddOns { get; set; } = new();
+    public List<ValidationAchievement> Achievements { get; set; } = new();
     public string EntryPath { get; set; } = "";
     public string Status { get; set; } = "Failed";
     public string? FailureKind { get; set; }
@@ -459,7 +556,7 @@ public sealed class CampaignScenarioInfo
     public string? Id { get; set; }
     public string? Name { get; set; }
     public string? NextScenario { get; set; }
-    public string? MapData { get; set; }
+    public bool HasMapData { get; set; }
     public string? MapFile { get; set; }
     public string? Source { get; set; }
     public ValidationProvenance? Provenance { get; set; }

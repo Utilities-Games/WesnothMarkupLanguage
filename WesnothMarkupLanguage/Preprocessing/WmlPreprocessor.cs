@@ -49,10 +49,17 @@ namespace WesnothMarkupLanguage
 
     public sealed class WmlPreprocessorOptions
     {
-        public WmlPreprocessorOptions()
+        public WmlPreprocessorOptions() => SetWesnothVersion("1.18.7");
+
+        /// <summary>Sets WESNOTH_VERSION and its three numeric component defines together.</summary>
+        public void SetWesnothVersion(string version)
         {
-            Defines["WESNOTH_VERSION"] = "1.18.7";
-            Defines["WESNOTH_VERSION_MAJOR"] = "1"; Defines["WESNOTH_VERSION_MINOR"] = "18"; Defines["WESNOTH_VERSION_REVISION"] = "7";
+            if (!Version.TryParse(version, out var parsed) || parsed.Build < 0 || parsed.Revision >= 0)
+                throw new ArgumentException("Expected a major.minor.revision version.", nameof(version));
+            Defines["WESNOTH_VERSION"] = parsed.ToString();
+            Defines["WESNOTH_VERSION_MAJOR"] = parsed.Major.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            Defines["WESNOTH_VERSION_MINOR"] = parsed.Minor.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            Defines["WESNOTH_VERSION_REVISION"] = parsed.Build.ToString(System.Globalization.CultureInfo.InvariantCulture);
         }
         public IDictionary<string, string> Defines { get; } = new Dictionary<string, string>(StringComparer.Ordinal);
         public IWmlSourceResolver? SourceResolver { get; set; }
@@ -143,7 +150,8 @@ namespace WesnothMarkupLanguage
                     if (directiveAllowed && (trimmed.StartsWith("#ifdef ", StringComparison.Ordinal) || trimmed.StartsWith("#ifndef ", StringComparison.Ordinal) || trimmed.StartsWith("#ifhave ", StringComparison.Ordinal) || trimmed.StartsWith("#ifnhave ", StringComparison.Ordinal) || trimmed.StartsWith("#ifver ", StringComparison.Ordinal) || trimmed.StartsWith("#ifnver ", StringComparison.Ordinal)))
                     {
                         var provenance = ProvenanceFor(context, sourceLine, Math.Max(0, line.IndexOf(trimmed, StringComparison.Ordinal)), trimmed.Length);
-                        bool result = await EvaluateCondition(trimmed, context.Source).ConfigureAwait(false); active.Push(new Condition(enabled, result, provenance)); enabled = enabled && result; continue;
+                        bool result = enabled && await EvaluateCondition(trimmed, context, sourceLine, provenance, includeDepth, macroDepth).ConfigureAwait(false);
+                        active.Push(new Condition(enabled, result, provenance)); enabled = enabled && result; continue;
                     }
                     if (directiveAllowed && trimmed.StartsWith("#else", StringComparison.Ordinal)) { var provenance = ProvenanceFor(context, sourceLine, Math.Max(0, line.IndexOf("#else", StringComparison.Ordinal)), 5); if (active.Count == 0) Error("WML2003", "#else without matching conditional.", provenance); else { var c = active.Pop(); c = new Condition(c.ParentEnabled, !c.Branch, c.Provenance); active.Push(c); enabled = c.ParentEnabled && c.Branch; } continue; }
                     if (directiveAllowed && trimmed.StartsWith("#endif", StringComparison.Ordinal)) { var provenance = ProvenanceFor(context, sourceLine, Math.Max(0, line.IndexOf("#endif", StringComparison.Ordinal)), 6); if (active.Count == 0) Error("WML2004", "#endif without matching conditional.", provenance); else { var c = active.Pop(); enabled = c.ParentEnabled; } continue; }
@@ -184,6 +192,7 @@ namespace WesnothMarkupLanguage
 
             private async Task<ExpansionResult> ExpandCallsAsync(string line, bool strongQuoted, ProcessingContext context, SourceLine sourceLine, int includeDepth, int macroDepth)
             {
+                long bytesBeforeLine = _bytes;
                 var output = new StringBuilder(); int position = 0;
                 while (position < line.Length)
                 {
@@ -202,13 +211,19 @@ namespace WesnothMarkupLanguage
                     if (tokens.Count > 0 && _macros.TryGetValue(tokens[0], out var macro)) replacement = await ExpandMacroAsync(macro, tokens.Skip(1).ToList(), invocationProvenance, includeDepth, macroDepth + 1).ConfigureAwait(false);
                     else if (tokens.Count > 0)
                     {
-                        string candidate = expression.Trim();
                         var kind = tokens.Count > 1 && IsSymbol(tokens[0]) ? WmlPreprocessorExpressionKind.MacroInvocation : tokens.Count == 1 && IsSymbol(tokens[0]) ? WmlPreprocessorExpressionKind.Ambiguous : WmlPreprocessorExpressionKind.Include;
-                        replacement = await IncludeAsync(expression, candidate, tokens[0], kind, invocationProvenance, context, includeDepth + 1, macroDepth).ConfigureAwait(false);
+                        string? candidate = expression.Trim();
+                        if (kind == WmlPreprocessorExpressionKind.Include && expression.Contains("{"))
+                            candidate = await ExpandPathAsync(expression, context, sourceLine, open + 1, includeDepth, macroDepth).ConfigureAwait(false);
+                        if (candidate != null)
+                            replacement = await IncludeAsync(expression, candidate, tokens[0], kind, invocationProvenance, context, includeDepth + 1, macroDepth).ConfigureAwait(false);
                     }
                     ShiftMapEntries(mapStart, output.Length);
                     output.Append(replacement); position = close + 1;
                 }
+                // Nested expansions enforce the limit as they grow. Append will charge
+                // the entire line, including those replacements, exactly once.
+                _bytes = bytesBeforeLine;
                 return new ExpansionResult(output.ToString(), strongQuoted);
             }
 
@@ -244,8 +259,18 @@ namespace WesnothMarkupLanguage
                 }
                 WmlSource? resolved;
                 try { resolved = await _resolver.ResolveAsync(path, invocation.LogicalSource ?? context.Source, _cancellation).ConfigureAwait(false); }
+                catch (OperationCanceledException) { throw; }
                 catch (Exception ex) { FailedFallback($"failed: {ex.Message}"); return string.Empty; }
-                if (resolved == null) { FailedFallback("was not found."); return string.Empty; }
+                if (resolved == null)
+                {
+                    // Keep the requesting file in unresolved macro diagnostics even
+                    // when a resolver signals a miss without throwing an I/O error.
+                    string? source = invocation.LogicalSource ?? context.Source;
+                    FailedFallback(kind == WmlPreprocessorExpressionKind.MacroInvocation && source != null
+                        ? $"failed: no matching include for the request from '{source}'."
+                        : "was not found.");
+                    return string.Empty;
+                }
                 if (!_includes.Add(resolved.Path)) { Error("WML2013", $"Include cycle detected at '{resolved.Path}'.", invocation, Context(true)); return string.Empty; }
                 try { return await ProcessTextAsync(resolved.Text, ProcessingContext.ForIncludedSource(resolved, context.ExpansionChain), includeDepth, macroDepth).ConfigureAwait(false); }
                 finally { _includes.Remove(resolved.Path); }
@@ -258,11 +283,69 @@ namespace WesnothMarkupLanguage
                 }
             }
 
-            private async Task<bool> EvaluateCondition(string line, string? source)
+            // A path such as ~{ROOT}/units contains macro calls, but their output is
+            // resolver input. It must never create spans in the expanded document.
+            private async Task<string?> ExpandPathAsync(string path, ProcessingContext context, SourceLine line, int offset, int includeDepth, int macroDepth)
+            {
+                var expanded = new StringBuilder();
+                int position = 0;
+                while (true)
+                {
+                    int open = path.IndexOf('{', position);
+                    if (open < 0) break;
+                    expanded.Append(path, position, open - position);
+                    int close = MatchingBrace(path, open);
+                    var invocation = ProvenanceFor(context, line, offset + open, (close < 0 ? path.Length : close + 1) - open);
+                    if (close < 0)
+                    {
+                        Error("WML2009", "Unterminated macro in include path.", invocation);
+                        return null;
+                    }
+                    var tokens = Tokens(path.Substring(open + 1, close - open - 1));
+                    if (tokens.Count == 0 || !_macros.TryGetValue(tokens[0], out var macro))
+                    {
+                        var diagnosticContext = new WmlPreprocessorDiagnosticContext(path.Substring(open + 1, close - open - 1),
+                            tokens.FirstOrDefault(), WmlPreprocessorExpressionKind.MacroInvocation, false, false, null);
+                        Error("WML2014", $"Unknown macro '{tokens.FirstOrDefault()}' in include path.", invocation, diagnosticContext);
+                        return null;
+                    }
+                    int mapStart = _map.Count, diagnosticsStart = _diagnostics.Count;
+                    long documentBytes = _bytes;
+                    _bytes = 0;
+                    string value = await ExpandMacroAsync(macro, tokens.Skip(1).ToList(), invocation, includeDepth, macroDepth + 1).ConfigureAwait(false);
+                    _bytes = documentBytes;
+                    _map.RemoveRange(mapStart, _map.Count - mapStart);
+                    if (_diagnostics.Skip(diagnosticsStart).Any(d => d.Severity == WmlDiagnosticSeverity.Error)) return null;
+                    expanded.Append(value.Trim());
+                    position = close + 1;
+                }
+                string result = expanded.Append(path, position, path.Length - position).ToString().Trim();
+                if (result.Length > 0) return result;
+                Error("WML2011", "Empty include path after macro expansion.", ProvenanceFor(context, line, offset, path.Length));
+                return null;
+            }
+
+            private async Task<bool> EvaluateCondition(string line, ProcessingContext context, SourceLine sourceLine, WmlExpansionProvenance provenance, int includeDepth, int macroDepth)
             {
                 var tokens = Tokens(line); if (tokens.Count < 2) return false; string op = tokens[0]; string value = tokens[1];
                 if (op == "#ifdef" || op == "#ifndef") return _macros.ContainsKey(value) == (op == "#ifdef");
-                if (op == "#ifhave" || op == "#ifnhave") { bool exists = _resolver != null && await _resolver.ExistsAsync(value, source, _cancellation).ConfigureAwait(false); return exists == (op == "#ifhave"); }
+                if (op == "#ifhave" || op == "#ifnhave")
+                {
+                    string? path = value;
+                    if (value.Contains("{"))
+                        path = await ExpandPathAsync(value, context, sourceLine, sourceLine.Text.IndexOf(value, StringComparison.Ordinal), includeDepth, macroDepth).ConfigureAwait(false);
+                    if (path == null) return false;
+                    try
+                    {
+                        bool exists = _resolver != null && await _resolver.ExistsAsync(path, provenance.LogicalSource ?? context.Source, _cancellation).ConfigureAwait(false);
+                        return exists == (op == "#ifhave");
+                    }
+                    catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is ArgumentException || ex is NotSupportedException)
+                    {
+                        Error("WML2011", $"Checking include '{path}' failed: {ex.Message}", provenance);
+                        return false;
+                    }
+                }
                 if (op == "#ifver" || op == "#ifnver")
                 {
                     string actual = _macros.TryGetValue(value, out var m) ? m.Body.Trim() : value; string compare = tokens.Count > 2 ? tokens[2] : ">="; string expected = tokens.Count > 3 ? tokens[3] : "0"; int c = CompareVersions(actual, expected);
@@ -273,37 +356,24 @@ namespace WesnothMarkupLanguage
 
             private WmlSyntaxTree AttachProvenance(WmlSyntaxTree syntax)
             {
-                ApplyProvenance(syntax.Document);
-                var diagnostics = syntax.Diagnostics.Select(d => new WmlDiagnostic(d.Code, d.Message, d.Severity, d.Span, d.PreprocessorContext, d.Provenance ?? FindProvenance(d.Span?.Start ?? -1, d.Span?.Length ?? 0))).ToList();
+                var index = new ProvenanceIndex(_map);
+                ApplyProvenance(syntax.Document, index);
+                var diagnostics = syntax.Diagnostics.Select(d => new WmlDiagnostic(d.Code, d.Message, d.Severity, d.Span, d.PreprocessorContext, d.Provenance ?? index.Find(d.Span))).ToList();
                 return new WmlSyntaxTree(syntax.Text, syntax.SourceName, syntax.Document, diagnostics);
             }
 
-            private void ApplyProvenance(WmlNode node)
+            private static void ApplyProvenance(WmlNode node, ProvenanceIndex index)
             {
-                if (node.Span != null) node.Provenance = FindProvenance(node.Span.Start, node.Span.Length);
+                if (node.Span != null) node.Provenance = index.Find(node.Span);
                 if (node is WmlTag tag)
                 {
-                    if (tag.ClosingSpan != null) tag.ClosingProvenance = FindProvenance(tag.ClosingSpan.Start, tag.ClosingSpan.Length);
-                    foreach (var child in tag.Children) ApplyProvenance(child);
+                    if (tag.ClosingSpan != null) tag.ClosingProvenance = index.Find(tag.ClosingSpan);
+                    foreach (var child in tag.Children) ApplyProvenance(child, index);
                 }
                 else if (node is WmlDocument document)
                 {
-                    foreach (var child in document.Children) ApplyProvenance(child);
+                    foreach (var child in document.Children) ApplyProvenance(child, index);
                 }
-            }
-
-            private WmlExpansionProvenance? FindProvenance(int outputStart, int outputLength)
-            {
-                if (outputStart < 0) return null;
-                int end = outputStart + Math.Max(1, outputLength); WmlSourceMapEntry? best = null;
-                foreach (var entry in _map)
-                {
-                    if (entry.Provenance == null || entry.OutputLength <= 0) continue;
-                    bool overlaps = entry.OutputStart < end && entry.OutputStart + entry.OutputLength > outputStart;
-                    if (!overlaps) continue;
-                    if (best == null || entry.Provenance.ExpansionChain.Count > best.Provenance!.ExpansionChain.Count || (entry.Provenance.ExpansionChain.Count == best.Provenance.ExpansionChain.Count && entry.OutputLength < best.OutputLength)) best = entry;
-                }
-                return best?.Provenance;
             }
 
             private void Append(StringBuilder output, string value, WmlExpansionProvenance provenance) { long bytes = Encoding.UTF8.GetByteCount(value); _bytes += bytes; if (_bytes > _options.MaxOutputBytes) throw new WmlException("Maximum preprocessor output size exceeded."); int start = output.Length; output.Append(value); if (value.Length > 0) _map.Add(new WmlSourceMapEntry(start, value.Length, provenance.LogicalSource, provenance)); }
@@ -410,7 +480,49 @@ namespace WesnothMarkupLanguage
                     if (!changed) break;
                 }
             }
-            private static List<string> Tokens(string input) { var result = new List<string>(); var b = new StringBuilder(); int paren = 0, braces = 0; bool quote = false, raw = false; for (int i = 0; i < input.Length; i++) { char c = input[i]; if (!quote && !raw && paren == 0 && braces == 0 && c == '(' && b.Length > 0 && b[b.Length - 1] == ')') { result.Add(b.ToString()); b.Clear(); } if (!quote && !raw && i + 1 < input.Length && c == '<' && input[i + 1] == '<') { raw = true; b.Append(c); b.Append(input[++i]); continue; } if (raw && i + 1 < input.Length && c == '>' && input[i + 1] == '>') { raw = false; b.Append(c); b.Append(input[++i]); continue; } if (!raw && c == '"') quote = !quote; if (!quote && !raw && c == '(') paren++; if (!quote && !raw && c == ')') paren--; if (!quote && !raw && c == '{') braces++; if (!quote && !raw && c == '}') braces--; if (!quote && !raw && paren == 0 && braces == 0 && char.IsWhiteSpace(c)) { if (b.Length > 0) { result.Add(b.ToString()); b.Clear(); } } else b.Append(c); } if (b.Length > 0) result.Add(b.ToString()); return result; }
+            private static bool IsValueFunction(string input, int start, int open)
+            {
+                // Formulas and image modifiers can occur inside a substituted argument,
+                // including immediately after the closing quote of a filename.
+                if (open == start) return false;
+                if (input[open - 1] == '$') return true;
+                int i = open - 1;
+                while (i >= start && (char.IsLetterOrDigit(input[i]) || input[i] == '_')) i--;
+                return i >= start && input[i] == '~' && i < open - 1;
+            }
+
+            private static List<string> Tokens(string input)
+            {
+                var result = new List<string>();
+                int start = 0, paren = 0, braces = 0;
+                bool quote = false, raw = false;
+                for (int i = 0; i < input.Length; i++)
+                {
+                    char c = input[i];
+                    if (raw)
+                    {
+                        if (c == '>' && i + 1 < input.Length && input[i + 1] == '>') { raw = false; i++; }
+                        continue;
+                    }
+                    if (c == '"') { quote = !quote; continue; }
+                    if (quote) continue;
+                    if (c == '<' && i + 1 < input.Length && input[i + 1] == '<') { raw = true; i++; continue; }
+
+                    // A top-level opening parenthesis begins a grouped argument
+                    // even when it immediately follows a scalar, e.g. $unit.id(...).
+                    if (paren == 0 && braces == 0 && (char.IsWhiteSpace(c) || (c == '(' && !IsValueFunction(input, start, i))))
+                    {
+                        if (i > start) result.Add(input.Substring(start, i - start));
+                        start = c == '(' ? i : i + 1;
+                    }
+                    if (c == '(') paren++;
+                    else if (c == ')' && paren > 0) paren--;
+                    else if (c == '{') braces++;
+                    else if (c == '}' && braces > 0) braces--;
+                }
+                if (start < input.Length) result.Add(input.Substring(start));
+                return result;
+            }
             private static string ExtractOptionalArguments(string body, IDictionary<string, string> optional)
             {
                 var lines = ReadLines(body); var output = new StringBuilder();

@@ -256,17 +256,62 @@ namespace WesnothMarkupLanguage
             foreach (var part0 in parts)
             {
                 string part = part0.Trim(); bool translatable = false;
-                if (part.StartsWith("_", StringComparison.Ordinal)) { translatable = true; part = part.Substring(1).TrimStart(); }
+                if (part.StartsWith("_", StringComparison.Ordinal))
+                {
+                    string candidate = part.Substring(1).TrimStart();
+                    translatable = candidate.StartsWith("\"", StringComparison.Ordinal) || candidate.StartsWith("<<", StringComparison.Ordinal);
+                    if (translatable) part = candidate;
+                }
                 WmlValueComponentKind kind;
                 string text;
                 if (part.StartsWith("<<", StringComparison.Ordinal) && part.EndsWith(">>", StringComparison.Ordinal) && part.Length >= 4) { kind = translatable ? WmlValueComponentKind.Translatable : WmlValueComponentKind.Raw; text = part.Substring(2, part.Length - 4); }
-                else if (part.StartsWith("\"", StringComparison.Ordinal) && part.EndsWith("\"", StringComparison.Ordinal) && part.Length >= 2) { kind = translatable ? WmlValueComponentKind.Translatable : WmlValueComponentKind.Quoted; text = part.Substring(1, part.Length - 2).Replace("\"\"", "\""); }
+                else if (part.StartsWith("\"", StringComparison.Ordinal) && part.Length >= 2)
+                {
+                    AddQuotedParts(part, translatable, components);
+                    continue;
+                }
                 else if (part.StartsWith("$(", StringComparison.Ordinal) && part.EndsWith(")", StringComparison.Ordinal)) { kind = WmlValueComponentKind.Formula; text = part; }
                 else if (part.StartsWith("$", StringComparison.Ordinal)) { kind = WmlValueComponentKind.Variable; text = part; }
                 else { kind = translatable ? WmlValueComponentKind.Translatable : WmlValueComponentKind.Unquoted; text = part; }
                 components.Add(new WmlValueComponent(kind, text));
             }
             return new WmlValue(components);
+        }
+
+        // Macro substitution can leave a quoted filename followed by an image
+        // modifier, frame timing or another quoted fragment, without an explicit +.
+        private static void AddQuotedParts(string part, bool translatable, List<WmlValueComponent> components)
+        {
+            int position = 0;
+            while (position < part.Length)
+            {
+                if (part[position] != '"')
+                {
+                    int next = part.IndexOf('"', position);
+                    if (next < 0) next = part.Length;
+                    string literal = part.Substring(position, next - position).Trim();
+                    if (literal.Length > 0) components.Add(new WmlValueComponent(WmlValueComponentKind.Unquoted, literal));
+                    position = next;
+                    continue;
+                }
+
+                int start = ++position;
+                while (position < part.Length)
+                {
+                    if (part[position] != '"') { position++; continue; }
+                    if (position + 1 == part.Length || part[position + 1] != '"') break;
+                    position += 2;
+                }
+                if (position == part.Length)
+                {
+                    components.Add(new WmlValueComponent(WmlValueComponentKind.Unquoted, part.Substring(start - 1)));
+                    return;
+                }
+                string text = part.Substring(start, position - start).Replace("\"\"", "\"");
+                components.Add(new WmlValueComponent(translatable ? WmlValueComponentKind.Translatable : WmlValueComponentKind.Quoted, text));
+                translatable = false;
+                position++;
+            }
         }
     }
 }

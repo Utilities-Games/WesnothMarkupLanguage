@@ -1,3 +1,4 @@
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -26,6 +27,81 @@ namespace WesnothMarkupLanguage.Test
         {
             var result = await WmlPreprocessor.ProcessAsync("#ifver WESNOTH_VERSION >= 1.18.0\n[a]\n[/a]\n#else\n[b]\n[/b]\n#endif\n"); Assert.Equal("a", Assert.Single(result.Syntax.Document.Tags).Name);
         }
+        [Fact] public async Task Version_override_updates_conditionals_and_all_component_defines_together()
+        {
+            var options = new WmlPreprocessorOptions();
+            Assert.Equal("1.18.7", options.Defines["WESNOTH_VERSION"]);
+            options.SetWesnothVersion("2.5.9");
+            foreach (string invalid in new[] { "2.5", "2.5.9.1", "unknown" })
+                Assert.Throws<ArgumentException>(() => options.SetWesnothVersion(invalid));
+
+            const string input = "#ifver WESNOTH_VERSION >= 2.5.9\nversion={WESNOTH_VERSION}\nparts={WESNOTH_VERSION_MAJOR}.{WESNOTH_VERSION_MINOR}.{WESNOTH_VERSION_REVISION}\n#endif\n";
+            var result = await WmlPreprocessor.ProcessAsync(input, options);
+            Assert.False(result.HasErrors);
+            Assert.Equal("version=2.5.9\nparts=2.5.9\n", result.Text);
+        }
+
+        [Fact] public async Task Path_macros_expand_for_includes_and_presence_checks_without_polluting_the_source_map()
+        {
+            const string path = "~add-ons/Probe/about.cfg";
+            var resolver = new RecordingResolver(new Dictionary<string, WmlSource> { [path] = new WmlSource(path, "[about][/about]") });
+            const string input = "#define LDR_PATH\nadd-ons/Probe#enddef\n#ifhave ~{LDR_PATH}/about.cfg\n{~{LDR_PATH}/about.cfg}\n#endif\n#ifnhave ~{LDR_PATH}/missing.cfg\n[missing][/missing]\n#endif\n";
+            var result = await WmlPreprocessor.ProcessAsync(input, new WmlPreprocessorOptions { SourceResolver = resolver }, "main.cfg");
+            Assert.False(result.HasErrors);
+            Assert.Equal(new[] { path, "~add-ons/Probe/missing.cfg" }, resolver.Checks);
+            Assert.Equal(path, Assert.Single(resolver.Requests));
+            Assert.Equal("[about][/about]\n[missing][/missing]\n", result.Text);
+            Assert.Equal(path, result.Syntax.Document.Tags.First().Provenance?.LogicalSource);
+            Assert.All(result.SourceMap, entry => Assert.Empty(entry.Provenance!.ExpansionChain));
+        }
+
+        [Fact] public async Task Invalid_path_macros_report_the_invocation_without_a_partial_lookup()
+        {
+            const string input = "  {~{UNKNOWN}/file.cfg}\n";
+            var resolver = new RecordingResolver();
+            var result = await WmlPreprocessor.ProcessAsync(input, new WmlPreprocessorOptions { SourceResolver = resolver }, "main.cfg");
+            var error = Assert.Single(result.Diagnostics);
+            Assert.Equal("WML2014", error.Code);
+            Assert.Equal("{UNKNOWN}", input.Substring(error.Span.Start, error.Span.Length));
+            Assert.Equal("UNKNOWN", error.PreprocessorContext?.Symbol);
+            Assert.False(error.PreprocessorContext?.IncludeFallbackAttempted);
+            Assert.Empty(resolver.Requests);
+        }
+
+        [Fact] public async Task Inactive_branches_skip_path_expansion_and_resolver_calls()
+        {
+            var resolver = new RecordingResolver();
+            const string input = "#ifdef DISABLED\n#ifhave unused.cfg\n{unused.cfg}\n#endif\n#ifnhave ~{UNDEFINED}/file.cfg\n#endif\n#else\n[active][/active]\n#endif\n";
+            var result = await WmlPreprocessor.ProcessAsync(input, new WmlPreprocessorOptions { SourceResolver = resolver });
+            Assert.False(result.HasErrors);
+            Assert.Equal("active", Assert.Single(result.Syntax.Document.Tags).Name);
+            Assert.Empty(resolver.Checks);
+            Assert.Empty(resolver.Requests);
+        }
+
+        [Theory]
+        [InlineData("#ifhave")]
+        [InlineData("#ifnhave")]
+        public async Task Denied_presence_check_reports_a_located_diagnostic_and_skips_the_body(string directive)
+        {
+            var resolver = new FileSystemWmlSourceResolver(Path.Combine(Path.GetTempPath(), "wml-test-root"));
+            string input = $"\n  {directive} ../outside.cfg\n[blocked][/blocked]\n#endif\n";
+            var result = await WmlPreprocessor.ProcessAsync(input, new WmlPreprocessorOptions { SourceResolver = resolver }, "main.cfg");
+            var error = Assert.Single(result.Diagnostics);
+            Assert.Equal("WML2011", error.Code);
+            Assert.Equal(("main.cfg", 2, 3), (error.Span.Source, error.Span.Line, error.Span.Column));
+            Assert.Empty(result.Syntax.Document.Tags);
+        }
+
+        [Theory]
+        [InlineData("{file.cfg}")]
+        [InlineData("#ifhave file.cfg\n#endif")]
+        public async Task Resolver_cancellation_propagates_instead_of_becoming_a_diagnostic(string input)
+        {
+            var options = new WmlPreprocessorOptions { SourceResolver = new CancelledResolver() };
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => WmlPreprocessor.ProcessAsync(input, options));
+        }
+
         [Fact] public async Task Supports_optional_named_arguments()
         {
             const string input = "#define ITEM ID\n#arg COST\n10\n#endarg\n[item]\nid={ID}\ncost={COST}\n[/item]\n#enddef\n{ITEM sword (COST=20)}\n";
@@ -96,6 +172,23 @@ namespace WesnothMarkupLanguage.Test
         [Fact] public async Task Enforces_output_limit()
         {
             var options = new WmlPreprocessorOptions { MaxOutputBytes = 2 }; await Assert.ThrowsAsync<WmlException>(() => WmlPreprocessor.ProcessAsync("[a]\n[/a]\n", options));
+        }
+        [Fact] public async Task Output_limit_counts_final_utf8_bytes_once_across_nested_expansions()
+        {
+            var options = new WmlPreprocessorOptions
+            {
+                MaxOutputBytes = 9,
+                SourceResolver = new RecordingResolver(new Dictionary<string, WmlSource>
+                {
+                    ["part.cfg"] = new WmlSource("part.cfg", "a={OUTER}{OUTER}\nb=")
+                })
+            };
+            options.Defines["INNER"] = "é";
+            options.Defines["OUTER"] = "{INNER}";
+            var result = await WmlPreprocessor.ProcessAsync("{part.cfg}", options);
+            Assert.Equal("a=éé\nb=", result.Text);
+            options.MaxOutputBytes--;
+            await Assert.ThrowsAsync<WmlException>(() => WmlPreprocessor.ProcessAsync("{part.cfg}", options));
         }
         [Fact] public async Task Does_not_expand_macros_in_comments()
         {
@@ -263,6 +356,44 @@ namespace WesnothMarkupLanguage.Test
             Assert.False(result.HasErrors); Assert.Equal("probe", filter.GetAttribute("id")); Assert.Equal("7", action.GetAttribute("value")); Assert.DoesNotContain(result.Syntax.Diagnostics, d => d.Code == "WML1007");
         }
 
+        [Theory]
+        [InlineData("$other.id", "$other.id")]
+        [InlineData("plain", "plain")]
+        [InlineData("\"a(b)\"", "a(b)")]
+        [InlineData("(image~RC(one))", "image~RC(one)")]
+        public async Task Grouped_block_can_immediately_follow_a_scalar(string argument, string value)
+        {
+            const string definition = "#define CHECK VALUE BLOCK\n[test]\nvalue={VALUE}\n{BLOCK}\n[/test]\n#enddef\n";
+            var result = await WmlPreprocessor.ProcessAsync(definition + "{CHECK " + argument + "(\n[then][/then]\n)}\n");
+            Assert.False(result.HasErrors);
+            var tag = Assert.Single(result.Syntax.Document.Tags);
+            Assert.Equal(value, tag.GetAttribute("value"));
+            Assert.Equal("then", Assert.Single(tag.Tags).Name);
+        }
+
+        [Fact] public async Task Substituted_image_functions_and_formulas_keep_following_arguments_aligned()
+        {
+            const string input = """
+                #define FRAME IMAGE CONDITION SOUND
+                [frame]
+                image={IMAGE}
+                condition={CONDITION}
+                sound={SOUND}
+                [/frame]
+                #enddef
+                #define WRAP IPF
+                {FRAME "probe.png{IPF}" $(x > 1) sample.ogg}
+                #enddef
+                {WRAP "~CS(2,-1,0)"}
+                """;
+            var result = await WmlPreprocessor.ProcessAsync(input);
+            Assert.False(result.HasErrors);
+            var frame = Assert.Single(result.Syntax.Document.Tags);
+            Assert.Equal("probe.png~CS(2,-1,0)", frame.GetAttribute("image"));
+            Assert.Equal("$(x > 1)", frame.GetAttribute("condition"));
+            Assert.Equal("sample.ogg", frame.GetAttribute("sound"));
+        }
+
         [Fact] public async Task Splits_adjacent_grouped_positional_arguments_without_whitespace()
         {
             const string input = "#define WRAP FIRST SECOND VALUE EXTRA\n[event]\n[filter]\n{FIRST}\n[/filter]\n[filter_second]\n{SECOND}\n[/filter_second]\nvalue={VALUE}\n[extra]\n{EXTRA}\n[/extra]\n[/event]\n#enddef\n{WRAP (\nid=one\n)(id=two) 0 (\n)}\n";
@@ -325,6 +456,8 @@ namespace WesnothMarkupLanguage.Test
             var resolver = new RecordingResolver(); var options = new WmlPreprocessorOptions { SourceResolver = resolver };
             var result = await WmlPreprocessor.ProcessAsync("{WC_MISSING_MACRO one two}\n", options, "main.cfg");
             var diagnostic = Assert.Single(result.Diagnostics, d => d.Code == "WML2014"); var context = Assert.IsType<WmlPreprocessorDiagnosticContext>(diagnostic.PreprocessorContext);
+            Assert.StartsWith("Unknown macro 'WC_MISSING_MACRO'; include fallback 'WC_MISSING_MACRO one two' failed:", diagnostic.Message);
+            Assert.Contains("main.cfg", diagnostic.Message);
             Assert.Equal("WC_MISSING_MACRO one two", context.Expression); Assert.Equal("WC_MISSING_MACRO", context.Symbol); Assert.Equal(WmlPreprocessorExpressionKind.MacroInvocation, context.ExpressionKind);
             Assert.False(context.MacroWasRegistered); Assert.True(context.IncludeFallbackAttempted); Assert.Equal("WC_MISSING_MACRO one two", context.IncludeCandidate);
             Assert.DoesNotContain(result.Diagnostics, d => d.Code == "WML2011" || d.Code == "WML2012"); Assert.Single(resolver.Requests);
@@ -411,13 +544,20 @@ namespace WesnothMarkupLanguage.Test
             Assert.Equal("macros.cfg", provenance.ExpansionChain[1].Invocation.Source);
         }
 
+        private sealed class CancelledResolver : IWmlSourceResolver
+        {
+            public Task<WmlSource?> ResolveAsync(string path, string? includingSource, CancellationToken cancellationToken) => Task.FromCanceled<WmlSource?>(new CancellationToken(true));
+            public Task<bool> ExistsAsync(string path, string? includingSource, CancellationToken cancellationToken) => Task.FromCanceled<bool>(new CancellationToken(true));
+        }
+
         private sealed class RecordingResolver : IWmlSourceResolver
         {
             private readonly IReadOnlyDictionary<string, WmlSource> _sources;
             public RecordingResolver(IReadOnlyDictionary<string, WmlSource>? sources = null) { _sources = sources ?? new Dictionary<string, WmlSource>(); }
             public IList<string> Requests { get; } = new List<string>();
+            public IList<string> Checks { get; } = new List<string>();
             public Task<WmlSource?> ResolveAsync(string path, string? includingSource, CancellationToken cancellationToken) { Requests.Add(path); _sources.TryGetValue(path, out var source); return Task.FromResult(source); }
-            public Task<bool> ExistsAsync(string path, string? includingSource, CancellationToken cancellationToken) => Task.FromResult(_sources.ContainsKey(path));
+            public Task<bool> ExistsAsync(string path, string? includingSource, CancellationToken cancellationToken) { Checks.Add(path); return Task.FromResult(_sources.ContainsKey(path)); }
         }
     }
 }

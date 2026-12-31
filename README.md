@@ -2,7 +2,7 @@
 
 A `.NET Standard 2.0` library for reading, writing, preprocessing, and mapping [Battle for Wesnoth](https://www.wesnoth.org/) WML configuration files.
 
-> Version 2 is a breaking redesign targeting Wesnoth 1.18.7 behavior.
+> Version 2 targets Wesnoth 1.18. Local compatibility checks cover 1.18.7 and 1.18.8.
 
 ## Parse and edit WML
 
@@ -38,51 +38,50 @@ WmlDocument document = WmlSerializer.Serialize(unit);
 
 ## Preprocess safely
 
+Use the installation's `data` directory for `{core/}` and `{campaigns/...}` includes. Register each local add-on and its dependencies explicitly before processing.
+
 ```csharp
-var options = new WmlPreprocessorOptions
-{
-    SourceResolver = new FileSystemWmlSourceResolver(addOnRoot, wesnothCoreRoot)
-};
+var resolver = new FileSystemWmlSourceResolver(dataDirectory);
+resolver.RegisterAddOn("Visitors", Path.Combine(addOnsDirectory, "Visitors"));
+resolver.RegisterAddOn("Shared", Path.Combine(addOnsDirectory, "Shared"));
+
+var options = new WmlPreprocessorOptions { SourceResolver = resolver };
+options.SetWesnothVersion("1.18.8");
+options.Defines["CAMPAIGN_VISITORS"] = "";
 options.Defines["HARD"] = "";
 
-WmlPreprocessorResult result = await WmlPreprocessor.ProcessAsync(source, options, fileName);
+var result = await WmlPreprocessor.ProcessAsync(
+    "{core/}\n{~add-ons/Visitors/}\n", options, "entry.cfg");
 ```
 
-Filesystem includes are restricted to explicit roots and reparse points are rejected by default. Wesnoth core data is not bundled; add its `data/core` directory as an allowed root when core macro definitions are required.
+`RegisterAddOn` accepts an exact, case-sensitive ID and the approved directory for that ID. It supports `~add-ons/ID/`, `add-ons/ID/` and `data/add-ons/ID/` in includes, `#ifhave` and `#ifnhave`. Path macros such as `{~{ROOT}/about.cfg}` expand before lookup. Relative includes stay within the owning add-on or use the ordinary data roots. Registered folders are excluded from global search. Keep the parent add-ons directory out of the ordinary roots. Reparse points are rejected by default and registered add-on lookups exclude publisher files (`.pbl`).
 
-## Status
+The library defaults to Wesnoth 1.18.7. `SetWesnothVersion` updates `WESNOTH_VERSION` and the major, minor and revision defines together. `MaxOutputBytes` limits expanded UTF-8 output, counting nested replacements once. Include and macro depth limits also apply.
 
-Version 2 includes the lossless parser, semantic DOM, canonical writer, POCO serializer, source diagnostics, root-sandboxed resolver, macro expansion, includes, common directives, conditionals, version checks, cycle detection, resource limits, and structured preprocessing provenance.
+## Changes in 2.1.0
 
-As of `2.0.7`, the local campaign validator has been run against a Wesnoth 1.18.7 installation copied under `References/Wesnoth-Installation`. With `NORMAL` difficulty and full `{core/}` preprocessing, 18 of the 19 discovered `_main.cfg` folders validate successfully through preprocessing, parsing, and DOM counting:
+- The preprocessor supports registered add-ons, nested include paths and grouped arguments immediately after scalars. Source lookup uses an index to preserve expansion provenance on large campaigns.
+- Quoted fragments with suffixes now produce the same identifiers and image values as Wesnoth. For example, `id="sample item"_1` yields `sample item_1`. A leading underscore in an ordinary identifier is preserved. Consumers that fingerprint parsed values should review the new results before upgrading.
+- The validator detects the installed version, accepts a difficulty symbol and a selected add-on campaign, and includes achievement metadata. Report schema 1.3 replaces the inline `mapData` payload with `hasMapData`. The parsed document still exposes the full attribute.
 
-- `Dead_Water`
-- `Delfadors_Memoirs`
-- `Descent_Into_Darkness`
-- `Eastern_Invasion`
-- `Heir_To_The_Throne`
-- `Legend_of_Wesmere`
-- `Liberty`
-- `Northern_Rebirth`
-- `Sceptre_of_Fire`
-- `Secrets_of_the_Ancients`
-- `Son_Of_The_Black_Eye`
-- `The_Hammer_of_Thursagan`
-- `The_Rise_Of_Wesnoth`
-- `The_South_Guard`
-- `tutorial`
-- `Two_Brothers`
-- `Under_the_Burning_Suns`
-- `Winds_of_Fate`
+## Local compatibility checks
 
-Purposeful gaps:
+The 2.1.0 survey ran with full `{core/}` preprocessing and `NORMAL` on local Wesnoth 1.18.7 and 1.18.8 installations. Each installation produced the following counts.
 
-- `World_Conquest` is discovered by `-All`, but it is multiplayer/resource-oriented and has no ordinary `[campaign]` metadata/define for this validator workflow. It is reported as `VAL1001` rather than silently skipped.
-- The validator checks WML preprocessing and parsing; it does not execute Lua, evaluate Wesnoth Formula Language, render maps, load images/sounds, or simulate game runtime behavior.
-- The default local survey defines `NORMAL`. Other difficulty symbols can still expose useful compatibility cases, but they are not part of the default coverage claim above.
-- Macro-expanded DOM nodes and diagnostics expose structured provenance through `WmlExpansionProvenance`: logical source, exact source span when known, macro symbol, definition span, invocation span, and nested expansion frames. After macro parameter substitution, generated macro-body text maps to the exact macro definition block rather than pretending every substituted character still has a token-exact body span.
+| Check | Result |
+| --- | ---: |
+| Campaign folders with ordinary single-player metadata | 18 passed |
+| Raw scenario files | 294 of 294 passed |
+| Raw campaign unit files | 196 of 196 passed |
+| Expanded scenarios | 293 |
+| Campaign-specific unit types | 280 |
+| Achievements | 35 |
 
-The same `2.0.7` local survey also validates campaign scenarios and campaign units. All 294 discovered scenario `.cfg` files and all 196 discovered campaign unit `.cfg` files parse successfully as raw WML syntax. The full expanded campaign DOMs expose 293 campaign scenarios and 280 campaign-specific unit types; `World_Conquest` remains outside this expanded DOM coverage for the metadata reason above.
+The 19th folder, `World_Conquest`, is multiplayer/resource-oriented and lacks the ordinary campaign metadata this workflow requires. It remains a visible `VAL1001` failure in `-All`.
+
+The local 1.18.8 add-on survey expanded 46 scenarios in `A_New_Order` with its declared `Akladian_Music` dependency and 95 and 115 scenarios in the two `Legend_of_the_Invincibles` campaigns respectively. All three selections passed with deprecation warnings. Local game and add-on data are excluded from Git and NuGet.
+
+These checks cover preprocessing, parsing and DOM inspection. They do not execute Lua, evaluate formulas, simulate gameplay or verify media files. `WmlExpansionProvenance` links nodes and diagnostics to their source, macro definitions and invocation frames. After substitution, a generated macro body maps to its definition block.
 
 ## Test an installed Wesnoth campaign
 
@@ -93,11 +92,11 @@ $env:WESNOTH_INSTALLATION_PATH = 'I:\SteamLibrary\steamapps\common\wesnoth'
 dotnet test --filter 'Category=InstalledGameIntegration'
 ```
 
-For persistent local configuration, create the ignored file `WesnothMarkupLanguage.Test/.env`:
+For persistent local configuration, create the ignored file `WesnothMarkupLanguage.Test/.env`. Set `WESNOTH_EXECUTABLE` to run differential tests against the local preprocessor. The previous `WESNOTH_1_18_7_EXECUTABLE` variable remains a fallback.
 
 ```dotenv
 WESNOTH_INSTALLATION_PATH=I:\SteamLibrary\steamapps\common\wesnoth
-WESNOTH_1_18_7_EXECUTABLE=I:\SteamLibrary\steamapps\common\wesnoth\wesnoth.exe
+WESNOTH_EXECUTABLE=I:\SteamLibrary\steamapps\common\wesnoth\wesnoth.exe
 ```
 
 Values already supplied by the shell or CI take precedence over `.env` values.
@@ -117,6 +116,14 @@ The repository includes a .NET 8 campaign validator for repeatable local compati
 
 # Every campaign that contains _main.cfg
 .\scripts\Validate-WesnothCampaigns.ps1 -All
+
+# Test a particular edition
+.\scripts\Validate-WesnothCampaigns.ps1 -Campaign Two_Brothers -Difficulty HARD
+
+# Local add-on, with one campaign selected from a multi-campaign folder
+$packs = Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'My Games/Wesnoth1.18/data/add-ons'
+.\scripts\Validate-WesnothCampaigns.ps1 -AddOnsRoot $packs -AddOn Legend_of_the_Invincibles `
+  -CampaignId Legend_of_the_Invincibles_VI -Difficulty NORMAL
 ```
 
 The wrapper supports `-InstallationRoot`, `-OutputPath`, `-MaxOutputMiB`, `-Configuration`, and `-NoBuild`. The console application can also be used directly:
@@ -128,7 +135,11 @@ dotnet run --project WesnothMarkupLanguage.CampaignValidator -- `
   --output artifacts/validation/campaign-validation.json
 ```
 
-Each campaign is preprocessed independently as `{core/}` plus its campaign entry, with its declared campaign symbol and `NORMAL` defined. The default report is `artifacts/validation/campaign-validation.json`. It contains deterministic campaign results, normalized source locations, structured provenance for diagnostics and summarized expanded scenario/unit nodes, preprocessing and parser diagnostics, source-map and DOM counts, raw parser results for `scenarios/**/*.cfg` and `units/**/*.cfg`, expanded `[scenario]` summaries, expanded campaign-specific `[unit_type]` summaries, and one of the statuses `Passed`, `Failed`, or `ResourceLimit`. Expanded WML and local game data are never copied into the report.
+Each run uses `{core/}`, the selected campaign's `define` and `extra_defines`, and one difficulty symbol (`--difficulty`, default `NORMAL`). Choose a symbol the campaign actually uses. The validator reads numeric version fields from `data/tools/wesnoth/version.py` as text. When unavailable, it reports `LibraryDefault` and uses 1.18.7.
+
+For an add-on use `--add-ons-root PATH --add-on FOLDER` and, when needed, `--campaign-id ID`. Use a separate add-ons directory or the installation's `data/add-ons` folder. Only the selected add-on and its transitive `_info.cfg` dependencies are registered. Missing, circular or invalid dependencies produce `VAL1003`. Dependency discovery allows up to 32 folders, 16 levels and 4 MiB per descriptor or entry file. A media dependency can omit `_main.cfg`.
+
+The default report is `artifacts/validation/campaign-validation.json`. It contains normalized source locations, structured provenance, diagnostics, source-map and DOM counts, raw parser results for scenario and unit files, expanded scenario and campaign unit summaries, and achievement IDs and progress metadata. Numbered add-on directories such as `scenarios2` are included in the folder-wide raw scan. Expanded counts use the selected campaign and difficulty. When no inline `[achievement_group]` exists, the validator preprocesses `achievements.cfg` independently with the same options. Each selection receives a status of `Passed`, `Failed` or `ResourceLimit`.
 
 `-All` discovers every folder under `data/campaigns` that contains `_main.cfg`. Folders that are multiplayer/resource-only rather than ordinary single-player campaigns, such as a file set with no matching `[campaign]` metadata, are retained in the report as validation failures with `VAL1001`.
 

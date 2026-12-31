@@ -27,8 +27,10 @@ namespace WesnothMarkupLanguage.Test
             Assert.Equal(0, exitCode);
             using JsonDocument report = JsonDocument.Parse(File.ReadAllText(reportPath));
             JsonElement root = report.RootElement;
-            Assert.Equal("1.2", root.GetProperty("schemaVersion").GetString());
+            Assert.Equal("1.3", root.GetProperty("schemaVersion").GetString());
             Assert.Equal("NORMAL", root.GetProperty("configuration").GetProperty("difficulty").GetString());
+            Assert.Equal("LibraryDefault", root.GetProperty("configuration").GetProperty("versionSource").GetString());
+            Assert.Equal("1.18.7", root.GetProperty("configuration").GetProperty("wesnothVersion").GetString());
             Assert.Equal(1, root.GetProperty("summary").GetProperty("passed").GetInt32());
             Assert.Equal(1, root.GetProperty("summary").GetProperty("scenarioFiles").GetInt32());
             Assert.Equal(1, root.GetProperty("summary").GetProperty("scenarioFilesPassed").GetInt32());
@@ -58,6 +60,158 @@ namespace WesnothMarkupLanguage.Test
             Assert.Contains(result.GetProperty("sourceFiles").EnumerateArray().Select(item => item.GetString()), path => path == "data/core/macros/_main.cfg");
             Assert.Equal(result.GetProperty("sourceFiles").GetArrayLength(), result.GetProperty("sourceFileCount").GetInt32());
             Assert.All(result.GetProperty("sourceFiles").EnumerateArray(), item => Assert.False(Path.IsPathRooted(item.GetString())));
+        }
+
+        [Fact]
+        public async Task Selected_difficulty_and_installed_release_apply_to_independent_achievement_files()
+        {
+            using var installation = SyntheticInstallation.Create();
+            installation.WriteCore("");
+            installation.WriteFile("data/tools/wesnoth/version.py", "major = 1\nminor = 18\nrelease = 8 # stable\nraise Exception()\n");
+            installation.WriteCampaign("Alpha", Campaign("Alpha", "ALPHA",
+                "#ifdef NORMAL\n#error wrong edition\n#endif\n#ifdef HARD\n#ifver WESNOTH_VERSION >= 1.18.8\n[scenario]\nid=selected\n[/scenario]\n#endif\n#endif\n"));
+            installation.WriteFile("data/campaigns/Alpha/achievements.cfg",
+                "#ifdef HARD\n[achievement_group]\ncontent_for=Alpha\n{./awards/one.cfg}\n[/achievement_group]\n#endif\n");
+            installation.WriteFile("data/campaigns/Alpha/awards/one.cfg",
+                "[achievement]\nid=award-{WESNOTH_VERSION_REVISION}\nmax_progress=2\n[sub_achievement][/sub_achievement]\n[/achievement]\n");
+            string output = Path.Combine(installation.Root, "report.json");
+
+            Assert.Equal(0, await Run(installation.Root, output, "--campaign", "Alpha", "--difficulty", "HARD"));
+            using var report = JsonDocument.Parse(File.ReadAllText(output));
+            var configuration = report.RootElement.GetProperty("configuration");
+            Assert.Equal("1.18.8", configuration.GetProperty("wesnothVersion").GetString());
+            Assert.Equal("data/tools/wesnoth/version.py", configuration.GetProperty("versionSource").GetString());
+            Assert.Equal("HARD", configuration.GetProperty("difficulty").GetString());
+            Assert.Equal(1, report.RootElement.GetProperty("summary").GetProperty("achievements").GetInt32());
+            var campaign = report.RootElement.GetProperty("campaigns")[0];
+            Assert.Equal(1, campaign.GetProperty("scenarioCount").GetInt32());
+            var award = Assert.Single(campaign.GetProperty("achievements").EnumerateArray());
+            Assert.Equal("Alpha", award.GetProperty("contentFor").GetString());
+            Assert.Equal("award-8", award.GetProperty("id").GetString());
+            Assert.Equal("2", award.GetProperty("maxProgress").GetString());
+            Assert.Equal(1, award.GetProperty("subAchievementCount").GetInt32());
+            Assert.Equal("data/campaigns/Alpha/awards/one.cfg", award.GetProperty("provenance").GetProperty("source").GetProperty("source").GetString());
+        }
+
+        [Fact]
+        public async Task Inline_achievements_take_precedence_and_invalid_sidecars_are_reported()
+        {
+            using var installation = SyntheticInstallation.Create();
+            installation.WriteCore("");
+            installation.WriteFile("data/tools/wesnoth/version.py", "major=1\nminor=18\nrelease=7+1\n");
+            installation.WriteCampaign("Alpha", Campaign("Alpha", "ALPHA", "[achievement_group]\n[achievement]\nid=inline\n[/achievement]\n[/achievement_group]\n"));
+            installation.WriteCampaign("Bravo", Campaign("Bravo", "BRAVO"));
+            foreach (string folder in new[] { "Alpha", "Bravo" })
+                installation.WriteFile($"data/campaigns/{folder}/achievements.cfg", "[achievement_group]\n[/wrong]\n");
+            string output = Path.Combine(installation.Root, "report.json");
+
+            Assert.Equal(1, await Run(installation.Root, output, "--all"));
+            using var report = JsonDocument.Parse(File.ReadAllText(output));
+            Assert.Equal("LibraryDefault", report.RootElement.GetProperty("configuration").GetProperty("versionSource").GetString());
+            var campaigns = report.RootElement.GetProperty("campaigns");
+            Assert.Equal("Passed", campaigns[0].GetProperty("status").GetString());
+            Assert.Equal("inline", campaigns[0].GetProperty("achievements")[0].GetProperty("id").GetString());
+            Assert.Equal("Failed", campaigns[1].GetProperty("status").GetString());
+            Assert.Equal("AchievementParser", campaigns[1].GetProperty("diagnostics")[0].GetProperty("phase").GetString());
+        }
+
+        [Fact]
+        public async Task Add_on_selects_one_campaign_and_registers_only_its_dependency_graph()
+        {
+            using var installation = SyntheticInstallation.Create();
+            installation.WriteCore("[unit_type]\nid=core\n[/unit_type]\n");
+            installation.WriteFile("packs/Media/_info.cfg", "[info]\ntype=media\nversion=1.2\n[/info]\n");
+            installation.WriteFile("packs/Shared/_info.cfg", "dependencies=Media\n");
+            installation.WriteFile("packs/Shared/config.cfg", "#define SHARED\nsuccess#enddef\n");
+            installation.WriteFile("packs/Hidden/private.cfg", "#error unrelated\n");
+            installation.WriteFile("packs/Book/_info.cfg", "[info]\ndependencies=\"Shared, Media\"\nversion=2.0\n[/info]\n");
+            installation.WriteFile("packs/Book/_main.cfg", Campaign("One", "FIRST") + """
+                [campaign]
+                    id=Two
+                    define=SECOND
+                    extra_defines=EXTRA, EXTRA_TWO
+                [/campaign]
+                #ifdef FIRST
+                #error wrong campaign
+                #endif
+                #ifdef SECOND
+                #ifhave ~add-ons/Hidden/private.cfg
+                #error undeclared sibling
+                #endif
+                #ifdef EXTRA
+                #ifdef EXTRA_TWO
+                #ifhave ~add-ons/Media/_info.cfg
+                {~add-ons/Shared/config.cfg}
+                {./scenarios2}
+                {./units}
+                #endif
+                #endif
+                #endif
+                #endif
+                """);
+            installation.WriteFile("packs/Book/scenarios1/one.cfg", "[scenario]\nid=other\n[/scenario]\n");
+            installation.WriteFile("packs/Book/scenarios2/two.cfg", "[scenario]\nid={SHARED}\nmap_data=\"inline-payload\"\n[/scenario]\n");
+            installation.WriteFile("packs/Book/units/unit.cfg", "[unit_type]\nid=local\n[/unit_type]\n");
+            string output = Path.Combine(installation.Root, "report.json");
+            string packs = Path.Combine(installation.Root, "packs");
+
+            Assert.Equal(1, await Run(installation.Root, output, "--add-ons-root", packs, "--add-on", "Book"));
+            Assert.Contains("VAL1001", File.ReadAllText(output));
+            Assert.Equal(1, await Run(installation.Root, output, "--add-ons-root", packs, "--add-on", "Book", "--campaign-id", "Missing"));
+            Assert.Equal(0, await Run(installation.Root, output, "--add-ons-root", packs, "--add-on", "Book", "--campaign-id", "Two"));
+            string json = File.ReadAllText(output);
+            Assert.DoesNotContain("inline-payload", json);
+            using var report = JsonDocument.Parse(json);
+            var campaign = report.RootElement.GetProperty("campaigns")[0];
+            Assert.Equal("Two", campaign.GetProperty("campaignId").GetString());
+            Assert.Equal("add-ons/Book/_main.cfg", campaign.GetProperty("entryPath").GetString());
+            Assert.Equal(new[] { "Media", "Shared", "Book" }, campaign.GetProperty("addOns").EnumerateArray().Select(item => item.GetProperty("id").GetString()));
+            Assert.Equal("1.2", campaign.GetProperty("addOns")[0].GetProperty("version").GetString());
+            Assert.Equal(2, campaign.GetProperty("scenarioFileCount").GetInt32());
+            var scenario = Assert.Single(campaign.GetProperty("scenarios").EnumerateArray());
+            Assert.Equal("success", scenario.GetProperty("id").GetString());
+            Assert.True(scenario.GetProperty("hasMapData").GetBoolean());
+            Assert.Equal("add-ons/Book/scenarios2/two.cfg", scenario.GetProperty("source").GetString());
+            Assert.Equal("local", Assert.Single(campaign.GetProperty("units").EnumerateArray()).GetProperty("id").GetString());
+        }
+
+        [Theory]
+        [InlineData("Absent")]
+        [InlineData("shared")]
+        [InlineData("../Other")]
+        [InlineData("Shared")]
+        public async Task Invalid_missing_or_cyclic_dependencies_fail_before_processing(string dependency)
+        {
+            using var installation = SyntheticInstallation.Create();
+            installation.WriteCore("#error must not run\n");
+            installation.WriteFile("packs/Single/_main.cfg", Campaign("Single", "SINGLE"));
+            installation.WriteFile("packs/Single/_info.cfg", $"dependencies={dependency}\n");
+            installation.WriteFile("packs/Shared/_info.cfg", "dependencies=Single\n");
+            string output = Path.Combine(installation.Root, "report.json");
+            Assert.Equal(1, await Run(installation.Root, output, "--add-ons-root", Path.Combine(installation.Root, "packs"), "--add-on", "Single"));
+            using var report = JsonDocument.Parse(File.ReadAllText(output));
+            var error = Assert.Single(report.RootElement.GetProperty("campaigns")[0].GetProperty("diagnostics").EnumerateArray());
+            Assert.Equal("VAL1003", error.GetProperty("code").GetString());
+            Assert.Contains(dependency == "Shared" ? "Circular" : dependency, error.GetProperty("message").GetString());
+        }
+
+        [Fact]
+        public async Task The_standard_data_add_ons_folder_is_isolated_and_diagnostics_use_logical_paths()
+        {
+            using var installation = SyntheticInstallation.Create();
+            installation.WriteCore("");
+            installation.WriteFile("data/add-ons/Book/_main.cfg", Campaign("Book", "BOOK", "{MISSING arg}\n{add-ons/Hidden/rules.cfg}\n"));
+            installation.WriteFile("data/add-ons/Hidden/rules.cfg", "[scenario]\nid=hidden\n[/scenario]\n");
+            string output = Path.Combine(installation.Root, "report.json");
+            string directory = Path.Combine(installation.Root, "data", "add-ons");
+            Assert.Equal(1, await Run(installation.Root, output, "--add-ons-root", directory, "--add-on", "Book"));
+            using var report = JsonDocument.Parse(File.ReadAllText(output));
+            var campaign = report.RootElement.GetProperty("campaigns")[0];
+            Assert.Equal(0, campaign.GetProperty("scenarioCount").GetInt32());
+            var diagnostics = campaign.GetProperty("diagnostics");
+            Assert.Equal(new[] { "WML2014", "WML2012" }, diagnostics.EnumerateArray().Select(d => d.GetProperty("code").GetString()));
+            Assert.DoesNotContain(installation.Root, diagnostics[0].GetProperty("message").GetString());
+            Assert.Equal(2, await Run(installation.Root, output, "--add-ons-root", Path.Combine(installation.Root, "data", "core"), "--add-on", "Book"));
         }
 
         [Fact]
@@ -153,6 +307,10 @@ namespace WesnothMarkupLanguage.Test
             Assert.Equal(2, await Run(installation.Root, reportPath));
             Assert.Equal(2, await Run(installation.Root, reportPath, "--all", "--campaign", "Known"));
             Assert.Equal(2, await Run(installation.Root, reportPath, "--campaign", "Missing"));
+            Assert.Equal(2, await Run(installation.Root, reportPath, "--add-on", "Known"));
+            Assert.Equal(2, await Run(installation.Root, reportPath, "--all", "--add-on", "Known", "--add-ons-root", installation.Root));
+            Assert.Equal(2, await Run(installation.Root, reportPath, "--all", "--campaign-id", "Known"));
+            Assert.Equal(2, await Run(installation.Root, reportPath, "--all", "--difficulty", "EASY,HARD"));
             Assert.False(File.Exists(reportPath));
         }
 

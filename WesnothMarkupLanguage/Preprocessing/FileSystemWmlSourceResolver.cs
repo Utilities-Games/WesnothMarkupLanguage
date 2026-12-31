@@ -11,16 +11,37 @@ namespace WesnothMarkupLanguage
     /// <summary>Resolves includes beneath explicitly allowed roots.</summary>
     public sealed class FileSystemWmlSourceResolver : IWmlSourceResolver
     {
+        private static readonly StringComparison PathComparison = Path.DirectorySeparatorChar == '\\'
+            ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        private static readonly string[] AddOnPrefixes = { "~add-ons/", "add-ons/", "data/add-ons/" };
         private readonly string[] _roots;
+        private readonly Dictionary<string, string> _addOns = new Dictionary<string, string>(StringComparer.Ordinal);
+
         public FileSystemWmlSourceResolver(params string[] roots)
         {
             if (roots == null || roots.Length == 0) throw new ArgumentException("At least one root is required.", nameof(roots));
-            _roots = roots.Select(r => Path.GetFullPath(r).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar).ToArray();
+            _roots = roots.Select(NormalizeRoot).ToArray();
         }
+
+        /// <summary>
+        /// Maps an exact, case-sensitive add-on ID to an approved directory. Register the selected
+        /// add-on and its dependencies before processing. These directories are never global search roots.
+        /// Local publishing files (.pbl) are excluded from add-on includes and existence checks.
+        /// </summary>
+        public void RegisterAddOn(string id, string directory)
+        {
+            if (string.IsNullOrWhiteSpace(id) || id == "." || id == ".." || id.IndexOfAny(new[] { '/', '\\', ':', '\0' }) >= 0)
+                throw new ArgumentException("An add-on ID must be a single directory name.", nameof(id));
+            if (string.IsNullOrWhiteSpace(directory)) throw new ArgumentException("An add-on directory is required.", nameof(directory));
+            _addOns.Add(id, NormalizeRoot(directory));
+        }
+
         public bool RejectReparsePoints { get; set; } = true;
         public async Task<WmlSource?> ResolveAsync(string path, string? includingSource, CancellationToken cancellationToken)
         {
-            string? resolved = ResolvePath(path, includingSource); if (resolved == null) return null; EnsureSafe(resolved);
+            cancellationToken.ThrowIfCancellationRequested();
+            string? resolved = ResolvePath(path, includingSource);
+            if (resolved == null) return null;
             if (File.Exists(resolved)) return new WmlSource(resolved, await ReadAsync(resolved, cancellationToken).ConfigureAwait(false));
             if (!Directory.Exists(resolved)) return null;
             var files = SelectDirectoryFiles(resolved); var builder = new StringBuilder(); var segments = new List<WmlSourceSegment>(); int textLine = 1;
@@ -36,26 +57,123 @@ namespace WesnothMarkupLanguage
             return new WmlSource(directorySource, builder.ToString(), segments);
         }
         public Task<bool> ExistsAsync(string path, string? includingSource, CancellationToken cancellationToken)
-        { string? resolved = ResolvePath(path, includingSource); return Task.FromResult(resolved != null && (File.Exists(resolved) || Directory.Exists(resolved))); }
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(ResolvePath(path, includingSource) != null);
+        }
+
+        private static string NormalizeRoot(string directory) =>
+            Path.GetFullPath(directory).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+
+        private static bool ContainsPath(string root, string full) =>
+            full.StartsWith(root, PathComparison) || string.Equals(full + Path.DirectorySeparatorChar, root, PathComparison);
+
+        private static bool IsPublishingFile(string full) =>
+            Path.GetFileName(full).Split(':')[0].TrimEnd(' ', '.').EndsWith(".pbl", StringComparison.OrdinalIgnoreCase);
+
+        private static string? AddOnPath(string path)
+        {
+            string normalized = path.Replace('\\', '/');
+            foreach (string prefix in AddOnPrefixes)
+            {
+                if (normalized.StartsWith(prefix, PathComparison)) return normalized.Substring(prefix.Length);
+                if (normalized.Length == prefix.Length - 1 && prefix.StartsWith(normalized, PathComparison)) return string.Empty;
+            }
+            return null;
+        }
+
+        private bool IsDataPath(string full)
+        {
+            if (!_roots.Any(root => ContainsPath(root, full))) return false;
+            if (_addOns.Count == 0) return true;
+            // A normalized relative or absolute path must not bypass an exact ID lookup.
+            return !_addOns.Values.Any(root => ContainsPath(root, full))
+                && !_roots.Any(root => full.StartsWith(root, PathComparison) && AddOnPath(full.Substring(root.Length)) != null);
+        }
+
+        private string? ExistingPath(string full)
+        {
+            if (!File.Exists(full) && !Directory.Exists(full)) return null;
+            EnsureSafe(full);
+            return full;
+        }
+
         private string? ResolvePath(string path, string? includingSource)
         {
-            var candidates = new List<string>(); if (Path.IsPathRooted(path)) candidates.Add(path); else { if (includingSource != null && Path.IsPathRooted(includingSource)) candidates.Add(Path.Combine(Path.GetDirectoryName(includingSource) ?? "", path)); foreach (var root in _roots) candidates.Add(Path.Combine(root, path)); }
-            var safeCandidates = new List<string>();
-            foreach (var candidate in candidates) { string full = Path.GetFullPath(candidate); if (_roots.Any(root => full.StartsWith(root, StringComparison.OrdinalIgnoreCase) || string.Equals(full + Path.DirectorySeparatorChar, root, StringComparison.OrdinalIgnoreCase))) safeCandidates.Add(full); }
-            foreach (var candidate in safeCandidates) if (File.Exists(candidate) || Directory.Exists(candidate)) return candidate;
-            if (safeCandidates.Count > 0) return safeCandidates[0];
-            throw new UnauthorizedAccessException($"Path '{path}' is outside the configured WML roots.");
+            if (_addOns.Count > 0 && AddOnPath(path) is string alias)
+            {
+                int slash = alias.IndexOf('/');
+                string id = slash < 0 ? alias : alias.Substring(0, slash);
+                if (!_addOns.TryGetValue(id, out var root)) return null;
+                string relative = slash < 0 ? "" : alias.Substring(slash + 1);
+                if (relative.StartsWith("/", StringComparison.Ordinal) || relative.IndexOf(':') >= 0 || relative.Split('/').Contains(".."))
+                    throw OutsideRoots();
+                string full = Path.GetFullPath(Path.Combine(root, relative));
+                if (!ContainsPath(root, full)) throw OutsideRoots();
+                return IsPublishingFile(full) ? null : ExistingPath(full);
+            }
+
+            if (Path.IsPathRooted(path))
+            {
+                string full = Path.GetFullPath(path);
+                if (!IsDataPath(full)) throw OutsideRoots();
+                return ExistingPath(full);
+            }
+
+            bool allowed = false;
+            if (includingSource != null && Path.IsPathRooted(includingSource))
+            {
+                string source = Path.GetFullPath(includingSource);
+                string local = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(source) ?? "", path));
+                string? owner = _addOns.Values.FirstOrDefault(root => ContainsPath(root, source));
+                if (owner != null && !ContainsPath(owner, local)) throw OutsideRoots();
+                if (owner != null && IsPublishingFile(local)) return null;
+                if (owner != null || IsDataPath(local))
+                {
+                    allowed = true;
+                    if (ExistingPath(local) is string match) return match;
+                }
+            }
+
+            foreach (string root in _roots)
+            {
+                string full = Path.GetFullPath(Path.Combine(root, path));
+                if (!IsDataPath(full)) continue;
+                allowed = true;
+                if (ExistingPath(full) is string match) return match;
+            }
+            if (!allowed) throw OutsideRoots();
+            return null;
+
+            UnauthorizedAccessException OutsideRoots() => new UnauthorizedAccessException($"Path '{path}' is outside the configured WML roots.");
         }
+
         private void EnsureSafe(string path)
         {
-            if (!RejectReparsePoints) return; string current = Path.GetPathRoot(path) ?? ""; foreach (var part in path.Substring(current.Length).Split(new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar }, StringSplitOptions.RemoveEmptyEntries)) { current = Path.Combine(current, part); if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) throw new UnauthorizedAccessException($"Reparse point '{current}' is not permitted."); }
+            if (!RejectReparsePoints) return;
+            string current = Path.GetPathRoot(path) ?? "";
+            var separators = new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar };
+            foreach (var part in path.Substring(current.Length).Split(separators, StringSplitOptions.RemoveEmptyEntries))
+            {
+                current = Path.Combine(current, part);
+                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                    throw new UnauthorizedAccessException($"Reparse point '{current}' is not permitted.");
+            }
         }
-        private static IEnumerable<string> SelectDirectoryFiles(string directory)
+
+        private IEnumerable<string> SelectDirectoryFiles(string directory)
         {
             string main = Path.Combine(directory, "_main.cfg"); if (File.Exists(main)) return new[] { main };
             string initial = Path.Combine(directory, "_initial.cfg"), final = Path.Combine(directory, "_final.cfg");
-            var files = Directory.GetFiles(directory, "*.cfg", SearchOption.TopDirectoryOnly).Where(f => !string.Equals(f, initial, StringComparison.OrdinalIgnoreCase) && !string.Equals(f, final, StringComparison.OrdinalIgnoreCase)).ToList();
-            foreach (var sub in Directory.GetDirectories(directory)) { string subMain = Path.Combine(sub, "_main.cfg"); if (File.Exists(subMain)) files.Add(subMain); }
+            var files = Directory.GetFiles(directory, "*.cfg", SearchOption.TopDirectoryOnly)
+                .Where(f => !string.Equals(f, initial, PathComparison) && !string.Equals(f, final, PathComparison)).ToList();
+            bool isDataDirectory = IsDataPath(directory);
+            foreach (var sub in Directory.GetDirectories(directory))
+            {
+                if (isDataDirectory && !IsDataPath(sub)) continue;
+                string subMain = Path.Combine(sub, "_main.cfg");
+                if (File.Exists(subMain)) files.Add(subMain);
+            }
             files = files.OrderBy(f => f.Substring(directory.Length).TrimStart(Path.DirectorySeparatorChar), StringComparer.Ordinal).ToList(); if (File.Exists(initial)) files.Insert(0, initial); if (File.Exists(final)) files.Add(final); return files;
         }
         private static int CountLineBreaks(string text) { int lines = 0; foreach (char c in text) if (c == '\n') lines++; return lines; }

@@ -14,6 +14,23 @@ namespace WesnothMarkupLanguage.Test
         [Fact] public void Reports_mismatched_tags() { var tree = WmlParser.Parse("[a]\n[/b]\n"); Assert.True(tree.HasErrors); Assert.Contains(tree.Diagnostics, d => d.Code == "WML1004"); }
         [Fact] public void Parses_special_values() { var value = WmlValue.Parse("_\"Hello\" + $unit.name + $(1 + 2)"); Assert.Equal(3, value.Components.Count); Assert.Equal(WmlValueComponentKind.Translatable, value.Components[0].Kind); Assert.Equal(WmlValueComponentKind.Variable, value.Components[1].Kind); Assert.Equal(WmlValueComponentKind.Formula, value.Components[2].Kind); }
 
+        [Theory]
+        [InlineData("\"a.png\"~CS(2,-1,0):1,\"b.png\":30", "a.png~CS(2,-1,0):1,b.png:30")]
+        [InlineData("\"a\"\"b\" \" c\"", "a\"b c")]
+        [InlineData("\"one\" two words \"three\"", "onetwo wordsthree")]
+        [InlineData("\"sample item\"_1", "sample item_1")]
+        [InlineData("_example", "_example")]
+        public void Quoted_fragments_and_suffixes_preserve_values_and_round_trip(string expression, string expected)
+        {
+            string input = "value=" + expression + "\n";
+            var tree = WmlParser.Parse(input);
+            Assert.False(tree.HasErrors);
+            Assert.Equal(expected, Assert.Single(tree.Document.Attributes).Value.Text);
+            Assert.Equal(input, WmlWriter.Write(tree));
+            var canonical = WmlParser.Parse(WmlWriter.Write(tree.Document));
+            Assert.Equal(expected, Assert.Single(canonical.Document.Attributes).Value.Text);
+        }
+
         [Fact] public void Tokenizes_adjacent_tags_with_exact_opening_and_closing_spans()
         {
             const string input = "[outer][redraw][/redraw] [first][/first][second][/second] # trailing\n[/outer]\n";
